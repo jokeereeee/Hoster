@@ -12,7 +12,7 @@ import tarfile
 import ast
 
 # ----------------- CONFIGURATION & CREDENTIALS -----------------
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9142046609:AAHJxB8qtiBAu_oNA1RmpOWM0Y-I_sLjGuE")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9142046609:AAGjU73V2IIQw4VfzzR2IL_hgRBnSNpUydo")
 OWNER_ID = int(os.getenv("OWNER_ID", "5471083342"))
 ADMIN_USERNAME = "@radualph"
 PAYOUT_CHANNEL_ID = int(os.getenv("PAYOUT_CHANNEL_ID", "-1004437555777"))
@@ -776,14 +776,14 @@ def pre_analyze_archive(file_path, original_name):
             with open(file_path, 'rb') as src, open(target_py, 'wb') as dst:
                 dst.write(src.read())
     except Exception as e:
-        return False, f"Archive extraction failed: {e}", None, "Low", []
+        return False, f"❌ *[DETECTION ERROR]* Archive extraction failed: `{e}`", None, "Low", []
 
     py_files = []
     has_requirements = False
 
     for root, dirs, files in os.walk(temp_folder):
         for f in files:
-            if f == "requirements.txt":
+            if f.lower() == "requirements.txt":
                 has_requirements = True
             elif f.endswith(".py"):
                 full_p = os.path.join(root, f)
@@ -791,7 +791,7 @@ def pre_analyze_archive(file_path, original_name):
                 py_files.append((f, rel_p, root, full_p))
 
     if not py_files:
-        return False, "❌ *[DETECTION ERROR]* No Python (.py) script found in archive!", None, "Low", []
+        return False, "❌ *[DETECTION ERROR]* **No Python (.py) script found in archive! Please include a valid bot script.**", None, "Low", []
 
     # AST Syntax Verification on all Python files
     for f_name, rel_p, f_dir, full_p in py_files:
@@ -801,14 +801,14 @@ def pre_analyze_archive(file_path, original_name):
             ast.parse(code_content, filename=f_name)
         except SyntaxError as se:
             err_msg = (
-                f"❌ *Syntax Error — Bot cannot start!*\n"
-                f"------------------------------------\n"
+                f"❌ *SYNTAX ERROR — BOT CANNOT START!* ❌\n"
+                f"*══════════════════════════════*\n"
                 f"🤖 *System:* `Radualph Host Engine`\n"
                 f"📄 *File:* `{f_name}`\n"
                 f"📍 *Line:* `{se.lineno}`\n"
                 f"⚠️ *Error:* `{se.msg}`\n\n"
                 f"```python\n{se.text or ''}\n```\n"
-                f"Fix the syntax error in your bot code and re-upload."
+                f"**Please fix the syntax error in your bot code and re-upload a working ZIP archive!**"
             )
             return False, err_msg, None, "Low", py_files
 
@@ -827,23 +827,21 @@ def pre_analyze_archive(file_path, original_name):
     try:
         with open(main_fp, "r", encoding="utf-8", errors="ignore") as mf:
             content = mf.read()
-            if "infinity_polling" in content or "run_polling" in content or "uvicorn" in content:
-                confidence = "High ✅"
-            elif "telebot" in content or "Bot(" in content:
-                confidence = "Medium 🟡"
+            if "infinity_polling" in content or "run_polling" in content or "uvicorn" in content or "Bot(" in content:
+                confidence = "High ✅ (Ready to Host)"
             else:
                 confidence = "Standard 🟢"
     except Exception:
         confidence = "Medium 🟡"
 
     analysis_summary = (
-        f"📦 *Archive:* `{original_name}`\n"
-        f"🔍 *Detection Results:*\n"
-        f"▪️ Entry Script: `{main_script}`\n"
-        f"▪️ Python Scripts Found: `{len(py_files)}`\n"
-        f"▪️ Requirements.txt: `{'Found ✅' if has_requirements else 'Not Found (Using Host Environment)'}`\n"
-        f"▪️ Code Syntax: `PASSED (No Syntax Errors) ✅`\n"
-        f"▪️ Confidence: `{confidence}`"
+        f"📦 *Archive Name:* `{original_name}`\n"
+        f"🔍 *Inspection Results:*\n"
+        f"▪️ **Entry Script:** `{main_script}`\n"
+        f"▪️ **Python Scripts Found:** `{len(py_files)}`\n"
+        f"▪️ **Requirements.txt:** `{'Found ✅' if has_requirements else 'Not Found (Using Host Environment)'}`\n"
+        f"▪️ **Code Syntax Status:** `PASSED (0 Syntax Errors) ✅`\n"
+        f"▪️ **Deployment Confidence:** `{confidence}`"
     )
 
     return True, analysis_summary, main_script, confidence, py_files
@@ -851,10 +849,10 @@ def pre_analyze_archive(file_path, original_name):
 def extract_and_deploy_bot(staged_path, original_name, bot_owner_id):
     """
     Extracts ZIP/tar archives into a dedicated isolated folder (`hosted_bots/bot_<owner>_<id>/`),
-    installs requirements.txt if present, and spawns the bot process safely.
+    installs requirements.txt if present, and spawns the bot process safely in the background.
     """
     ext_id = uuid.uuid4().hex[:8]
-    extract_folder = os.path.join(HOSTED_BOTS_DIR, f"bot_{bot_owner_id}_{ext_id}")
+    extract_folder = os.path.abspath(os.path.join(HOSTED_BOTS_DIR, f"bot_{bot_owner_id}_{ext_id}"))
     os.makedirs(extract_folder, exist_ok=True)
 
     try:
@@ -869,13 +867,13 @@ def extract_and_deploy_bot(staged_path, original_name, bot_owner_id):
             with open(staged_path, 'rb') as src, open(target_py, 'wb') as dst:
                 dst.write(src.read())
     except Exception as e:
-        return False, f"Archive extraction failed: {e}", None
+        return False, f"Archive extraction failed: `{e}`", None
 
     req_path = None
     py_files = []
     for root, dirs, files in os.walk(extract_folder):
         for f in files:
-            if f == "requirements.txt":
+            if f.lower() == "requirements.txt":
                 req_path = os.path.join(root, f)
             elif f.endswith(".py"):
                 full_p = os.path.join(root, f)
@@ -899,10 +897,34 @@ def extract_and_deploy_bot(staged_path, original_name, bot_owner_id):
             break
 
     _, main_script, script_dir, _ = best_candidate
-    run_cmd = f"{sys.executable} {main_script}"
+    
+    # Ensure BOT_TOKEN is inherited in background process environment
+    env = os.environ.copy()
+    
+    run_cmd = [sys.executable, main_script]
 
     try:
-        proc = subprocess.Popen(run_cmd, shell=True, cwd=script_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        log_file_path = os.path.join(extract_folder, "bot_output.log")
+        with open(log_file_path, "w") as log_f:
+            proc = subprocess.Popen(
+                run_cmd,
+                cwd=script_dir,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=env
+            )
+        
+        # Give process 1.5 seconds to initialize and verify it hasn't crashed immediately
+        time.sleep(1.5)
+        poll_res = proc.poll()
+        if poll_res is not None:
+            # Process crashed immediately, read log
+            log_content = "Unknown error"
+            if os.path.exists(log_file_path):
+                with open(log_file_path, "r", encoding="utf-8", errors="ignore") as lf:
+                    log_content = lf.read()[:1000]
+            return False, f"Bot process exited immediately with code {poll_res}.\nLog output:\n`{log_content}`", None
+
         bg_processes[proc.pid] = {
             'process': proc,
             'cmd': f"Hosted Bot: {original_name} ({main_script})",
@@ -912,6 +934,7 @@ def extract_and_deploy_bot(staged_path, original_name, bot_owner_id):
         return True, proc.pid, main_script
     except Exception as e:
         return False, None, str(e)
+
 
 @bot.message_handler(content_types=['document'])
 def handle_upload(message):
@@ -927,7 +950,6 @@ def handle_upload(message):
         bot.reply_to(message, "⚠️ *Access Denied:* Please join all channels.", reply_markup=get_join_channels_keyboard(missing), parse_mode="Markdown")
         return
 
-    global current_dir
     file_name = message.document.file_name or "uploaded_bot.zip"
 
     try:
@@ -944,7 +966,6 @@ def handle_upload(message):
         is_valid, analysis_msg, entry_script, confidence, py_files = pre_analyze_archive(staged_path, file_name)
 
         if not is_valid:
-            # Syntax Error detected! Clean up and show error report (Image 6 style)
             if os.path.exists(staged_path):
                 os.remove(staged_path)
             bot.reply_to(message, analysis_msg, parse_mode="Markdown")
@@ -963,7 +984,7 @@ def handle_upload(message):
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
         }
 
-        # ADMIN: Show Pre-Deployment Confirmation with Confirm / Cancel buttons (User Image 3 & 4 style)
+        # ADMIN: Show Pre-Deployment Confirmation with Confirm / Cancel buttons
         if is_owner(user_id):
             admin_confirm_markup = types.InlineKeyboardMarkup(row_width=2)
             admin_confirm_markup.add(
@@ -979,12 +1000,65 @@ def handle_upload(message):
             bot.reply_to(message, admin_confirm_text, parse_mode="Markdown", reply_markup=admin_confirm_markup)
             return
 
-        # REGULAR USERS: Forward to Payout Channel with Audit Buttons
-        raw_full_name = f"{message.from_user.first_name} {message.from_user.last_name or ''}".strip()
+        # REGULAR USERS: Show Pre-Deployment Confirmation before forwarding to Payout Channel
+        user_confirm_markup = types.InlineKeyboardMarkup(row_width=2)
+        user_confirm_markup.add(
+            types.InlineKeyboardButton("🚀 Yes, Send for Deployment", callback_data=f"user_deploy_yes_{req_id}"),
+            types.InlineKeyboardButton("❌ Cancel", callback_data=f"user_deploy_no_{req_id}")
+        )
+        user_confirm_text = (
+            f"📦 *[BOT PRE-DEPLOYMENT INSPECTION]* 📦\n"
+            f"*══════════════════════════════*\n"
+            f"{analysis_msg}\n\n"
+            f"⚠️ *Code checks passed!* Do you want to submit this bot to the Admin Payout Channel for deployment audit?"
+        )
+        bot.reply_to(message, user_confirm_text, parse_mode="Markdown", reply_markup=user_confirm_markup)
+
+    except Exception as e:
+        bot.reply_to(message, f"❌ *[SUBMISSION FAILED]* Error: {e}")
+
+# ----------------- USER DEPLOYMENT CONFIRMATION CALLBACKS -----------------
+
+@bot.callback_query_handler(func=lambda call: call.data.startswith("user_deploy_"))
+def handle_user_deployment_confirmation(call):
+    user_id = call.from_user.id
+    if is_banned(user_id):
+        bot.answer_callback_query(call.id, "🚫 Banned.", show_alert=True)
+        return
+
+    parts = call.data.split("_")
+    action = parts[2] # yes or no
+    req_id = parts[3]
+
+    info = pending_deployments.get(req_id)
+    if not info or info["user_id"] != user_id:
+        bot.answer_callback_query(call.id, "⚠️ Request expired or invalid.", show_alert=True)
+        return
+
+    if action == "no":
+        pending_deployments.pop(req_id, None)
+        if os.path.exists(info["staged_path"]):
+            os.remove(info["staged_path"])
+        bot.answer_callback_query(call.id, "❌ Deployment cancelled.")
+        bot.edit_message_text(
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            text="❌ *[DEPLOYMENT CANCELLED]* File discarded.",
+            parse_mode="Markdown"
+        )
+        return
+
+    # action == "yes": Forward to Payout Channel now
+    bot.answer_callback_query(call.id, "🚀 Submitting to Payout Channel...")
+
+    try:
+        raw_full_name = info["full_name"]
         safe_full_name = escape_markdown(raw_full_name)
-        safe_username = f"@{escape_markdown(message.from_user.username)}" if message.from_user.username else "None"
-        safe_filename = escape_markdown(file_name)
-        file_size_kb = round((message.document.file_size or len(downloaded_file)) / 1024, 2)
+        safe_username = f"@{escape_markdown(info['username'])}" if info["username"] else "None"
+        safe_filename = escape_markdown(info["file_name"])
+        
+        file_size_bytes = os.path.getsize(info["staged_path"]) if os.path.exists(info["staged_path"]) else 0
+        file_size_kb = round(file_size_bytes / 1024, 2)
 
         payout_markup = types.InlineKeyboardMarkup(row_width=2)
         btn_approve = types.InlineKeyboardButton("✅ Approve & Host Bot", callback_data=f"deploy_approve_{req_id}")
@@ -992,6 +1066,9 @@ def handle_upload(message):
         btn_ban = types.InlineKeyboardButton("🚫 Reject & Ban User", callback_data=f"deploy_ban_{req_id}")
         payout_markup.add(btn_approve, btn_reject)
         payout_markup.add(btn_ban)
+
+        # Re-generate analysis message
+        _, analysis_msg, _, _, _ = pre_analyze_archive(info["staged_path"], info["file_name"])
 
         payout_caption = (
             f"🛡 *[PAYOUT HOSTING & AUDIT REQUEST]* 🛡\n"
@@ -1006,7 +1083,7 @@ def handle_upload(message):
             f"🔍 *Admin Action Required:* Inspect the attached bot code/archive. Approve to extract and host live in isolated sandbox."
         )
 
-        with open(staged_path, 'rb') as doc_to_send:
+        with open(info["staged_path"], 'rb') as doc_to_send:
             bot.send_document(
                 PAYOUT_CHANNEL_ID,
                 doc_to_send,
@@ -1015,18 +1092,25 @@ def handle_upload(message):
                 reply_markup=payout_markup
             )
 
-        bot.reply_to(
-            message,
-            f"⏳ *[BOT SENT FOR HOSTING & CODE AUDIT]*\n\n"
-            f"📄 *File:* `{safe_filename}`\n"
-            f"🆔 *Tracking ID:* `{req_id}`\n\n"
-            f"{analysis_msg}\n\n"
-            f"Your bot archive has been forwarded to the Admin Payout Channel for inspection.\n"
-            f"Once approved by the Admin, your bot will be extracted, dependencies installed, and hosted live! 🚀",
+        bot.edit_message_text(
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            text=(
+                f"⏳ *[BOT SENT FOR HOSTING & CODE AUDIT]*\n\n"
+                f"📄 *File:* `{safe_filename}`\n"
+                f"🆔 *Tracking ID:* `{req_id}`\n\n"
+                f"Your bot archive has been submitted and forwarded to the Admin Payout Channel for inspection.\n"
+                f"Once approved by the Admin, your bot will be extracted, dependencies installed, and hosted live! 🚀"
+            ),
             parse_mode="Markdown"
         )
     except Exception as e:
-        bot.reply_to(message, f"❌ *[SUBMISSION FAILED]* Error: {e}")
+        bot.edit_message_text(
+            chat_id=call.message.chat.id,
+            message_id=call.message.message_id,
+            text=f"❌ *[SUBMISSION FAILED]* Error: {e}",
+            parse_mode="Markdown"
+        )
 
 # ----------------- DIRECT TERMINAL COMMANDS -----------------
 
@@ -1327,7 +1411,7 @@ def handle_callbacks(call):
             pass
         return
 
-    # Payout File Approval: APPROVE & HOST BOT (User files forwarded to payout channel)
+    # Payout File Approval: APPROVE & HOST BOT
     if call.data.startswith("deploy_approve_"):
         if not is_owner(user_id):
             bot.answer_callback_query(call.id, "⛔ Only Admin can approve hosting.", show_alert=True)
@@ -1462,8 +1546,7 @@ def handle_callbacks(call):
             pass
         return
 
-    # ----------------- ADMIN CONTROL PANEL CALLBACKS -----------------
-
+    # ADMIN CONTROL PANEL CALLBACKS
     if call.data == "btn_admin_panel":
         if not is_owner(user_id):
             bot.answer_callback_query(call.id, "⛔ Admin only.", show_alert=True)
