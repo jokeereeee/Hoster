@@ -7,6 +7,8 @@ import psutil
 import json
 import time
 import uuid
+import zipfile
+import tarfile
 
 # ----------------- CONFIGURATION & CREDENTIALS -----------------
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9142046609:AAF129Ob5JHyE7PEOy8GIAbOgvJYtkBhnGk")
@@ -23,9 +25,11 @@ USERS_FILE = "allowed_users.json"
 BANNED_FILE = "banned_users.json"
 CONFIG_FILE = "bot_config.json"
 PENDING_FILES_DIR = "pending_deployments"
+HOSTED_BOTS_DIR = "hosted_bots"
 MAX_CHANNELS = 10
 
 os.makedirs(PENDING_FILES_DIR, exist_ok=True)
+os.makedirs(HOSTED_BOTS_DIR, exist_ok=True)
 
 current_dir = os.getcwd()
 bg_processes = {}
@@ -56,7 +60,7 @@ def load_users():
         try:
             with open(USERS_FILE, "r", encoding="utf-8") as f:
                 users = set(json.load(f))
-                users.add(OWNER_ID)  # Ensure Admin always has lifetime access
+                users.add(OWNER_ID)
                 return users
         except Exception:
             return {OWNER_ID}
@@ -72,7 +76,7 @@ def load_banned():
         try:
             with open(BANNED_FILE, "r", encoding="utf-8") as f:
                 banned = set(json.load(f))
-                banned.discard(OWNER_ID)  # Admin can never be banned
+                banned.discard(OWNER_ID)
                 return banned
         except Exception:
             return set()
@@ -127,7 +131,6 @@ def is_banned(user_id):
     return user_id in banned_users
 
 def is_allowed_user(user_id):
-    # Admin has lifetime/infinite access anytime anywhere
     if is_owner(user_id):
         return True
     if is_banned(user_id):
@@ -135,11 +138,6 @@ def is_allowed_user(user_id):
     return user_id in allowed_users
 
 def check_channel_subscriptions(user_id):
-    """
-    Checks if a user is subscribed to ALL configured channels (up to 10).
-    Admin bypasses all channel checks.
-    Returns: (is_all_joined: bool, missing_channels: list of dicts)
-    """
     if is_owner(user_id):
         return True, []
 
@@ -233,21 +231,21 @@ def get_help_text(user_id):
     count = len(channels)
     role_badge = "👑 LIFETIME ADMIN (INFINITE ACCESS)" if is_owner(user_id) else "🔑 AUTHORIZED KEY USER"
     deploy_note = (
-        "▪️ Send document directly - Deploys immediately to active dir 📤"
+        "▪️ Send zip/py document - Extracts & hosts bot automatically 🚀"
         if is_owner(user_id)
-        else "▪️ Send document directly - Sends file to Admin Payout Log for code inspection & approval 🛡"
+        else "▪️ Send zip document - Sends file to Admin Payout Log for code inspection & hosting 🛡"
     )
     return (
-        f"⚡️ *DEV X HOST | NEON TERMINAL* ⚡️\n"
+        f"⚡️ *RADUALPH HOST | NEON TERMINAL* ⚡️\n"
         f"*═════════════════════════*\n"
         f"*Access Level:* `{role_badge}`\n"
-        f"Welcome to the core system. 🚀\n\n"
+        f"Welcome to the core hosting system. 🚀\n\n"
         f"💻 *TERMINAL ACTIONS:*\n"
         f"▪️ Direct commands (`ls`, `mkdir`, `git status`)\n"
         f"▪️ `cd <dir>` - Switch active directory 📂\n"
         f"▪️ `pip install <pkg>` - Install Python package 💉\n"
         f"▪️ `python <script.py>` - Execute scripts 🔥\n\n"
-        f"🗂 *FILE & DEPLOYMENT OPERATIONS:*\n"
+        f"🗂 *FILE & HOSTING OPERATIONS:*\n"
         f"{deploy_note}\n"
         f"▪️ `/download <filename>` - Download file from server 📥\n\n"
         f"⚙️ *BACKGROUND ENGINES:*\n"
@@ -288,7 +286,7 @@ def show_admin_panel(chat_id, message_id=None):
     files_count = len(pending_deployments)
 
     text = (
-        f"👑 *[DEV X HOST — ADMIN CONTROL PANEL]* 👑\n"
+        f"👑 *[RADUALPH HOST — ADMIN CONTROL PANEL]* 👑\n"
         f"*══════════════════════════════*\n"
         f"🛡 *Master Admin:* `{OWNER_ID}` ({ADMIN_USERNAME})\n"
         f"♾ *Admin Privilege:* `LIFETIME / INFINITE ACCESS`\n"
@@ -547,13 +545,11 @@ def handle_channel_forward(message):
 def send_menu(message):
     user_id = message.from_user.id
 
-    # Admin always has lifetime/infinite access
     if is_owner(user_id):
         text = get_help_text(user_id)
         bot.reply_to(message, text, parse_mode="Markdown", reply_markup=get_main_menu_keyboard(user_id))
         return
 
-    # Check if user is banned
     if is_banned(user_id):
         bot.reply_to(
             message,
@@ -562,7 +558,6 @@ def send_menu(message):
         )
         return
 
-    # Check All Channel Memberships
     is_all_joined, missing = check_channel_subscriptions(user_id)
     if not is_all_joined:
         bot.reply_to(
@@ -573,7 +568,6 @@ def send_menu(message):
         )
         return
 
-    # Check Key / Whitelist Authorization
     if not is_allowed_user(user_id):
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton("🔑 Request Access Key from Admin", callback_data="send_auth_request"))
@@ -730,7 +724,7 @@ def stop_ps(message):
     except Exception:
         bot.reply_to(message, "⚠️ *Format Error:*\nUse: `/stop <pid>`", parse_mode="Markdown")
 
-# ----------------- FILE OPERATIONS & PAYOUT DEPLOYMENT APPROVAL SYSTEM -----------------
+# ----------------- FILE OPERATIONS & HOSTING EXTRACTION ENGINE -----------------
 
 @bot.message_handler(commands=['download'])
 def download_file(message):
@@ -763,6 +757,75 @@ def download_file(message):
     else:
         bot.reply_to(message, "❌ *[404]* File not found in current directory! 🔍")
 
+def extract_and_host_bot(file_path, original_name, bot_owner_id):
+    """
+    Extracts ZIP/tar archives, detects main entry point (bot.py, main.py, app.py, etc.),
+    installs requirements if present, and spawns the hosted bot as a background subprocess.
+    Returns (success: bool, info_message: string, pid: int)
+    """
+    ext_id = uuid.uuid4().hex[:8]
+    extract_folder = os.path.join(HOSTED_BOTS_DIR, f"bot_{bot_owner_id}_{ext_id}")
+    os.makedirs(extract_folder, exist_ok=True)
+
+    try:
+        if zipfile.is_zipfile(file_path):
+            with zipfile.ZipFile(file_path, 'r') as zf:
+                zf.extractall(extract_folder)
+        elif tarfile.is_tarfile(file_path):
+            with tarfile.open(file_path, 'r:*') as tf:
+                tf.extractall(extract_folder)
+        else:
+            # Single file (.py)
+            target_py = os.path.join(extract_folder, original_name)
+            with open(file_path, 'rb') as src, open(target_py, 'wb') as dst:
+                dst.write(src.read())
+    except Exception as e:
+        return False, f"Extraction failed: {e}", None
+
+    # Search for requirements.txt and install packages if any
+    req_path = None
+    main_script = None
+
+    for root, dirs, files in os.walk(extract_folder):
+        for f in files:
+            if f == "requirements.txt":
+                req_path = os.path.join(root, f)
+
+    if req_path:
+        try:
+            subprocess.run([sys.executable, "-m", "pip", "install", "-r", req_path], check=False, capture_output=True, text=True, timeout=120)
+        except Exception as e:
+            print(f"[!] Pip install warning for {extract_folder}: {e}")
+
+    # Locate main startup script (prioritize bot.py, main.py, app.py, run.py)
+    candidate_scripts = ["bot.py", "main.py", "app.py", "run.py"]
+    found_candidates = []
+
+    for root, dirs, files in os.walk(extract_folder):
+        for f in files:
+            if f.endswith(".py"):
+                full_p = os.path.join(root, f)
+                rel_p = os.path.relpath(full_p, extract_folder)
+                if f in candidate_scripts:
+                    found_candidates.insert(0, (f, rel_p, root))
+                else:
+                    found_candidates.append((f, rel_p, root))
+
+    if not found_candidates:
+        return False, "No Python (.py) script found in the uploaded archive!", None
+
+    _, script_rel, script_dir = found_candidates[0]
+    main_script = script_rel
+
+    # Spawn hosted bot process
+    run_cmd = f"{sys.executable} {main_script}"
+    try:
+        proc = subprocess.Popen(run_cmd, shell=True, cwd=script_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        bg_processes[proc.pid] = {'process': proc, 'cmd': f"Hosted Bot: {original_name} ({main_script})", 'owner': bot_owner_id}
+        return True, f"Hosted successfully!\n📂 Folder: `hosted_bots/{os.path.basename(extract_folder)}`\n🚀 Main Script: `{main_script}`", proc.pid
+    except Exception as e:
+        return False, f"Failed to spawn process: {e}", None
+
 @bot.message_handler(content_types=['document'])
 def handle_upload(message):
     user_id = message.from_user.id
@@ -778,22 +841,38 @@ def handle_upload(message):
         return
 
     global current_dir
-    file_name = message.document.file_name or "uploaded_file"
+    file_name = message.document.file_name or "uploaded_bot.zip"
 
-    # Admin bypasses payout file approval and uploads directly anytime
+    # Admin bypasses payout audit and hosts/deploys directly anytime
     if is_owner(user_id):
         try:
             file_info = bot.get_file(message.document.file_id)
             downloaded_file = bot.download_file(file_info.file_path)
-            filepath = os.path.join(current_dir, file_name)
-            with open(filepath, 'wb') as new_file:
-                new_file.write(downloaded_file)
-            bot.reply_to(message, f"👑 *[ADMIN DIRECT UPLOAD]*\nFile secured immediately at:\n`{filepath}` 🔒", parse_mode="Markdown")
+            temp_path = os.path.join(PENDING_FILES_DIR, file_name)
+            with open(temp_path, 'wb') as f:
+                f.write(downloaded_file)
+
+            # If it's a zip/tar/py, extract & host automatically!
+            if file_name.endswith(('.zip', '.tar', '.gz', '.py')):
+                success, info_msg, pid = extract_and_host_bot(temp_path, file_name, user_id)
+                if success:
+                    bot.reply_to(message, f"👑 *[ADMIN AUTO-HOSTED & DEPLOYED]*\n\n{info_msg}\n⚙️ *Running PID:* `{pid}` 🚀", parse_mode="Markdown")
+                else:
+                    # Fallback to direct save
+                    target_path = os.path.join(current_dir, file_name)
+                    with open(target_path, 'wb') as dst:
+                        dst.write(downloaded_file)
+                    bot.reply_to(message, f"👑 *[ADMIN DIRECT UPLOAD]*\nSaved to `{target_path}`\n*(Hosting note: {info_msg})* 📂", parse_mode="Markdown")
+            else:
+                target_path = os.path.join(current_dir, file_name)
+                with open(target_path, 'wb') as dst:
+                    dst.write(downloaded_file)
+                bot.reply_to(message, f"👑 *[ADMIN DIRECT UPLOAD]*\nFile saved to `{target_path}` 🔒", parse_mode="Markdown")
         except Exception as e:
             bot.reply_to(message, f"❌ *[UPLOAD FAILED]* Error: {e}")
         return
 
-    # Regular authorized users: Save to staging and send to Private Payout Channel for Admin Code Inspection
+    # Regular authorized users: Save to staging and send to Private Payout Channel for Admin Audit & Hosting Approval
     try:
         req_id = uuid.uuid4().hex[:10]
         file_info = bot.get_file(message.document.file_id)
@@ -824,27 +903,25 @@ def handle_upload(message):
         }
 
         payout_markup = types.InlineKeyboardMarkup(row_width=2)
-        btn_approve = types.InlineKeyboardButton("✅ Approve & Deploy", callback_data=f"deploy_approve_{req_id}")
+        btn_approve = types.InlineKeyboardButton("✅ Approve & Host Bot", callback_data=f"deploy_approve_{req_id}")
         btn_reject = types.InlineKeyboardButton("❌ Reject File", callback_data=f"deploy_reject_{req_id}")
         btn_ban = types.InlineKeyboardButton("🚫 Reject & Ban User", callback_data=f"deploy_ban_{req_id}")
         payout_markup.add(btn_approve, btn_reject)
         payout_markup.add(btn_ban)
 
         payout_caption = (
-            f"🛡 *[PAYOUT DEPLOYMENT AUDIT REQUEST]* 🛡\n"
+            f"🛡 *[PAYOUT HOSTING & AUDIT REQUEST]* 🛡\n"
             f"*══════════════════════════════*\n"
             f"🆔 *Audit ID:* `{req_id}`\n"
             f"👤 *Deployer:* {safe_full_name} ({safe_username})\n"
             f"🪪 *User ID:* `{user_id}`\n"
             f"📄 *File Name:* `{safe_filename}`\n"
             f"📦 *File Size:* `{file_size_kb} KB`\n"
-            f"📂 *Target Path:* `{escape_markdown(target_path)}`\n"
             f"🕒 *Submitted:* `{pending_deployments[req_id]['timestamp']}`\n"
             f"*══════════════════════════════*\n"
-            f"🔍 *Admin Action Required:* Inspect the attached file code above. If genuine and safe, approve to deploy to server."
+            f"🔍 *Admin Action Required:* Inspect the attached bot code/archive. Approve to extract and host live on server."
         )
 
-        # Send file + approval buttons to the Private Payout Channel (-1004437555777)
         with open(staged_path, 'rb') as doc_to_send:
             bot.send_document(
                 PAYOUT_CHANNEL_ID,
@@ -854,14 +931,13 @@ def handle_upload(message):
                 reply_markup=payout_markup
             )
 
-        # Also notify Admin directly via DM with quick info
         try:
             bot.send_message(
                 OWNER_ID,
-                f"📨 *[NEW DEPLOYMENT FILE SUBMITTED]*\n"
+                f"📨 *[NEW BOT HOSTING SUBMISSION]*\n"
                 f"👤 User: {safe_full_name} (`{user_id}`)\n"
                 f"📄 File: `{safe_filename}` (`{req_id}`)\n"
-                f"💳 Sent to Payout Audit Channel (`{PAYOUT_CHANNEL_ID}`) for code review & approval.",
+                f"💳 Sent to Payout Audit Channel (`{PAYOUT_CHANNEL_ID}`) for code review & hosting approval.",
                 parse_mode="Markdown"
             )
         except Exception:
@@ -869,11 +945,11 @@ def handle_upload(message):
 
         bot.reply_to(
             message,
-            f"⏳ *[FILE SENT FOR PAYOUT CODE AUDIT]*\n\n"
+            f"⏳ *[BOT SENT FOR HOSTING & CODE AUDIT]*\n\n"
             f"📄 *File:* `{safe_filename}`\n"
             f"🆔 *Tracking ID:* `{req_id}`\n\n"
-            f"Your file has been forwarded to the Admin Payout Channel for security and code inspection.\n"
-            f"Once the Admin approves your file, it will be deployed automatically and you will be notified! 🛡",
+            f"Your bot archive has been forwarded to the Admin Payout Channel for inspection.\n"
+            f"Once approved by the Admin, your bot will be extracted, dependencies installed, and hosted live! 🚀",
             parse_mode="Markdown"
         )
     except Exception as e:
@@ -934,12 +1010,10 @@ def direct_terminal(message):
 def handle_callbacks(call):
     user_id = call.from_user.id
 
-    # Check if user is banned (except Admin)
     if is_banned(user_id):
         bot.answer_callback_query(call.id, "🚫 You are permanently banned from using this bot.", show_alert=True)
         return
 
-    # 1. Verification of Channel Subscriptions
     if call.data == "verify_membership":
         is_all_joined, missing = check_channel_subscriptions(user_id)
         if is_all_joined:
@@ -979,7 +1053,6 @@ def handle_callbacks(call):
             )
         return
 
-    # 2. User Sends Key Authorization Request to Admin
     if call.data == "send_auth_request":
         is_all_joined, missing = check_channel_subscriptions(user_id)
         if not is_all_joined:
@@ -1028,30 +1101,10 @@ def handle_callbacks(call):
                 text="⏳ *[KEY REQUEST TRANSMITTED]*\n\nYour key authorization request has been sent to the System Admin.\nYou will receive a notification as soon as your key is approved! 🚀",
                 parse_mode="Markdown"
             )
-        except Exception:
-            try:
-                plain_text = (
-                    f"🔑 [NEW KEY ACCESS REQUEST]\n\n"
-                    f"Name: {raw_full_name}\n"
-                    f"Username: @{call.from_user.username if call.from_user.username else 'None'}\n"
-                    f"User ID: {user_id}\n"
-                    f"Channels Status: Verified Member of all {channels_count} channels\n\n"
-                    f"Approve access key for this user?"
-                )
-                bot.send_message(OWNER_ID, plain_text, reply_markup=admin_markup)
-                pending_requests.add(user_id)
-                bot.answer_callback_query(call.id, "📨 Key request sent to Admin!")
-                bot.edit_message_text(
-                    chat_id=call.message.chat.id,
-                    message_id=call.message.message_id,
-                    text="⏳ *[KEY REQUEST TRANSMITTED]*\n\nYour key authorization request has been sent to the System Admin.\nYou will receive a notification as soon as your key is approved! 🚀",
-                    parse_mode="Markdown"
-                )
-            except Exception as e2:
-                bot.answer_callback_query(call.id, f"Error reaching Admin: {e2}", show_alert=True)
+        except Exception as e:
+            bot.answer_callback_query(call.id, f"Error reaching Admin: {e}", show_alert=True)
         return
 
-    # 3. Admin Decision: APPROVE KEY
     if call.data.startswith("auth_allow_"):
         if not is_owner(user_id):
             bot.answer_callback_query(call.id, "⛔ Admin only.", show_alert=True)
@@ -1087,7 +1140,6 @@ def handle_callbacks(call):
             print(f"[!] Notification to user {target_uid} failed: {e}")
         return
 
-    # 4. Admin Decision: DENY KEY
     if call.data.startswith("auth_deny_"):
         if not is_owner(user_id):
             bot.answer_callback_query(call.id, "⛔ Admin only.", show_alert=True)
@@ -1112,7 +1164,6 @@ def handle_callbacks(call):
             pass
         return
 
-    # 5. Admin Decision: BAN USER FROM KEY REQUEST
     if call.data.startswith("auth_ban_"):
         if not is_owner(user_id):
             bot.answer_callback_query(call.id, "⛔ Admin only.", show_alert=True)
@@ -1144,61 +1195,63 @@ def handle_callbacks(call):
             pass
         return
 
-    # 6. Payout File Approval: APPROVE & DEPLOY
+    # Payout File Approval: APPROVE & HOST BOT
     if call.data.startswith("deploy_approve_"):
         if not is_owner(user_id):
-            bot.answer_callback_query(call.id, "⛔ Only Admin can approve deployments.", show_alert=True)
+            bot.answer_callback_query(call.id, "⛔ Only Admin can approve hosting.", show_alert=True)
             return
         req_id = call.data.replace("deploy_approve_", "")
         info = pending_deployments.pop(req_id, None)
         if not info:
-            bot.answer_callback_query(call.id, "⚠️ Deployment request already processed or expired.", show_alert=True)
+            bot.answer_callback_query(call.id, "⚠️ Hosting request already processed or expired.", show_alert=True)
             return
 
         try:
-            os.makedirs(os.path.dirname(info["target_path"]), exist_ok=True)
-            with open(info["staged_path"], "rb") as src, open(info["target_path"], "wb") as dst:
-                dst.write(src.read())
+            success, info_msg, pid = extract_and_host_bot(info["staged_path"], info["file_name"], info["user_id"])
             if os.path.exists(info["staged_path"]):
                 os.remove(info["staged_path"])
 
-            bot.answer_callback_query(call.id, "✅ File Approved & Deployed!")
-            old_caption = call.message.caption or ""
-            new_caption = old_caption + f"\n\n🟢 STATUS: APPROVED & DEPLOYED by Admin on {time.strftime('%Y-%m-%d %H:%M:%S')}"
-            try:
-                bot.edit_message_caption(
-                    chat_id=call.message.chat.id,
-                    message_id=call.message.message_id,
-                    caption=new_caption
-                )
-            except Exception:
-                pass
+            if success:
+                bot.answer_callback_query(call.id, "✅ Bot Approved & Hosted Successfully!")
+                old_caption = call.message.caption or ""
+                new_caption = old_caption + f"\n\n🟢 STATUS: APPROVED & HOSTED (PID {pid}) by Admin on {time.strftime('%Y-%m-%d %H:%M:%S')}"
+                try:
+                    bot.edit_message_caption(
+                        chat_id=call.message.chat.id,
+                        message_id=call.message.message_id,
+                        caption=new_caption
+                    )
+                except Exception:
+                    pass
 
-            try:
-                bot.send_message(
-                    info["user_id"],
-                    f"✅ *[DEPLOYMENT FILE APPROVED]*\n\n"
-                    f"📄 *File:* `{escape_markdown(info['file_name'])}`\n"
-                    f"🆔 *Audit ID:* `{req_id}`\n"
-                    f"📂 *Secured At:* `{escape_markdown(info['target_path'])}`\n\n"
-                    f"Your code passed inspection and is now deployed on the server! 🚀",
-                    parse_mode="Markdown"
-                )
-            except Exception:
-                pass
+                try:
+                    bot.send_message(
+                        info["user_id"],
+                        f"✅ *[BOT HOSTING APPROVED]*\n\n"
+                        f"📄 *File:* `{escape_markdown(info['file_name'])}`\n"
+                        f"🆔 *Audit ID:* `{req_id}`\n"
+                        f"⚙️ *Process PID:* `{pid}`\n\n"
+                        f"{info_msg}\n\n"
+                        f"Your bot has passed inspection and is now hosted live on the server! 🚀",
+                        parse_mode="Markdown"
+                    )
+                except Exception:
+                    pass
+            else:
+                bot.answer_callback_query(call.id, f"Hosting error: {info_msg}", show_alert=True)
         except Exception as e:
-            bot.answer_callback_query(call.id, f"Deployment error: {e}", show_alert=True)
+            bot.answer_callback_query(call.id, f"Hosting error: {e}", show_alert=True)
         return
 
-    # 7. Payout File Approval: REJECT FILE
+    # Payout File Approval: REJECT FILE
     if call.data.startswith("deploy_reject_"):
         if not is_owner(user_id):
-            bot.answer_callback_query(call.id, "⛔ Only Admin can reject deployments.", show_alert=True)
+            bot.answer_callback_query(call.id, "⛔ Only Admin can reject hosting.", show_alert=True)
             return
         req_id = call.data.replace("deploy_reject_", "")
         info = pending_deployments.pop(req_id, None)
         if not info:
-            bot.answer_callback_query(call.id, "⚠️ Deployment request already processed or expired.", show_alert=True)
+            bot.answer_callback_query(call.id, "⚠️ Request already processed or expired.", show_alert=True)
             return
 
         if os.path.exists(info["staged_path"]):
@@ -1222,17 +1275,17 @@ def handle_callbacks(call):
         try:
             bot.send_message(
                 info["user_id"],
-                f"❌ *[DEPLOYMENT FILE REJECTED]*\n\n"
+                f"❌ *[BOT HOSTING REJECTED]*\n\n"
                 f"📄 *File:* `{escape_markdown(info['file_name'])}`\n"
                 f"🆔 *Audit ID:* `{req_id}`\n\n"
-                f"Your uploaded file did not pass Admin code inspection and was rejected.",
+                f"Your uploaded bot archive did not pass Admin inspection and was rejected.",
                 parse_mode="Markdown"
             )
         except Exception:
             pass
         return
 
-    # 8. Payout File Approval: REJECT & BAN USER
+    # Payout File Approval: REJECT & BAN USER
     if call.data.startswith("deploy_ban_"):
         if not is_owner(user_id):
             bot.answer_callback_query(call.id, "⛔ Admin only.", show_alert=True)
@@ -1240,7 +1293,7 @@ def handle_callbacks(call):
         req_id = call.data.replace("deploy_ban_", "")
         info = pending_deployments.pop(req_id, None)
         if not info:
-            bot.answer_callback_query(call.id, "⚠️ Deployment request already processed or expired.", show_alert=True)
+            bot.answer_callback_query(call.id, "⚠️ Request already processed or expired.", show_alert=True)
             return
 
         if os.path.exists(info["staged_path"]):
@@ -1271,7 +1324,7 @@ def handle_callbacks(call):
         try:
             bot.send_message(
                 target_uid,
-                f"🚫 *[DEPLOYMENT REJECTED & ACCOUNT BANNED]*\n\n"
+                f"🚫 *[HOSTING REJECTED & ACCOUNT BANNED]*\n\n"
                 f"Your file `{escape_markdown(info['file_name'])}` was flagged during Admin inspection and your account has been permanently banned.",
                 parse_mode="Markdown"
             )
@@ -1397,17 +1450,17 @@ def handle_callbacks(call):
             return
         markup = types.InlineKeyboardMarkup(row_width=1)
         if not pending_deployments:
-            text = "📂 *[PENDING PAYOUT FILE AUDITS]*\n\nNo pending deployment files awaiting approval."
+            text = "📂 *[PENDING HOSTING AUDITS]*\n\nNo pending bot archives awaiting hosting approval."
         else:
-            text = f"📂 *[PENDING PAYOUT FILE AUDITS]* ({len(pending_deployments)})\n\n"
+            text = f"📂 *[PENDING HOSTING AUDITS]* ({len(pending_deployments)})\n\n"
             for req_id, info in list(pending_deployments.items()):
                 text += (
                     f"🆔 `{req_id}` | 📄 `{escape_markdown(info['file_name'])}`\n"
                     f"   👤 User: `{info['user_id']}` | 🕒 {info['timestamp']}\n\n"
                 )
                 markup.add(
-                    types.InlineKeyboardButton(f"✅ Approve {info['file_name'][:20]}", callback_data=f"deploy_approve_{req_id}"),
-                    types.InlineKeyboardButton(f"❌ Reject {info['file_name'][:20]}", callback_data=f"deploy_reject_{req_id}")
+                    types.InlineKeyboardButton(f"✅ Approve & Host {info['file_name'][:15]}", callback_data=f"deploy_approve_{req_id}"),
+                    types.InlineKeyboardButton(f"❌ Reject {info['file_name'][:15]}", callback_data=f"deploy_reject_{req_id}")
                 )
         markup.add(types.InlineKeyboardButton("🔙 Back to Admin Panel", callback_data="btn_admin_panel"))
         bot.edit_message_text(chat_id=call.message.chat.id, message_id=call.message.message_id, text=text, parse_mode="Markdown", reply_markup=markup)
@@ -1418,16 +1471,15 @@ def handle_callbacks(call):
         if not is_owner(user_id):
             return
         text = (
-            f"💳 *[PAYOUT AUDIT CHANNEL CONFIGURATION]*\n\n"
+            f"💳 *[PAYOUT AUDIT & HOSTING CHANNEL CONFIGURATION]*\n\n"
             f"📢 *Private Payout Channel ID:* `{PAYOUT_CHANNEL_ID}`\n"
             f"👑 *Admin ID:* `{OWNER_ID}` ({ADMIN_USERNAME})\n"
-            f"🛡 *Workflow:* Every file uploaded by a key-approved user is automatically forwarded to the Payout Channel with Approve / Reject / Ban inline buttons so you can inspect the code before deployment."
+            f"🛡 *Workflow:* Every bot zip uploaded by a key-approved user is automatically forwarded to the Payout Channel with Approve / Reject / Ban buttons so you can inspect and host it live."
         )
         bot.edit_message_text(chat_id=call.message.chat.id, message_id=call.message.message_id, text=text, parse_mode="Markdown", reply_markup=get_admin_back_keyboard())
         bot.answer_callback_query(call.id)
         return
 
-    # Channel Manager Actions
     if call.data == "btn_channel_info":
         if not is_owner(user_id):
             return
@@ -1466,7 +1518,6 @@ def handle_callbacks(call):
         show_channel_manager(call.message.chat.id, call.message.message_id)
         return
 
-    # Check authorization for other controls
     if not is_allowed_user(user_id):
         bot.answer_callback_query(call.id, "⛔ Access denied. Key approval required.", show_alert=True)
         return
@@ -1476,7 +1527,6 @@ def handle_callbacks(call):
         bot.answer_callback_query(call.id, "⚠️ Channel membership required!", show_alert=True)
         return
 
-    # Kill Process Callback
     if call.data.startswith("kill_"):
         pid = int(call.data.replace("kill_", ""))
         if pid in bg_processes:
@@ -1491,7 +1541,6 @@ def handle_callbacks(call):
             bot.answer_callback_query(call.id, "PID already stopped or not found.")
         return
 
-    # Dashboard Actions
     if call.data == "btn_main_menu":
         bot.edit_message_text(
             chat_id=call.message.chat.id,
@@ -1620,5 +1669,5 @@ def handle_callbacks(call):
         )
         bot.answer_callback_query(call.id)
 
-print(f"⚡️ DEV X HOST is online | Lifetime Admin: {OWNER_ID} ({ADMIN_USERNAME}) | Payout Channel: {PAYOUT_CHANNEL_ID}")
+print(f"⚡️ RADUALPH HOST is online | Lifetime Admin: {OWNER_ID} ({ADMIN_USERNAME}) | Payout Channel: {PAYOUT_CHANNEL_ID}")
 bot.infinity_polling()
