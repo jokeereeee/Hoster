@@ -84,6 +84,59 @@ MAX_BOTS_PER_ADMIN = int(os.getenv("MAX_BOTS_PER_ADMIN", "50"))
 MAX_CHANNELS = int(os.getenv("MAX_CHANNELS", "10"))
 MAX_LOG_BYTES = int(os.getenv("MAX_LOG_BYTES", str(1024 * 1024)))  # 1 MB per bot log cap
 AUTO_RESTART_CRASHED = os.getenv("AUTO_RESTART_CRASHED", "true").lower() in ("1", "true", "yes")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+
+def _get_gemini_api_key() -> str:
+    if GEMINI_API_KEY:
+        return GEMINI_API_KEY
+    try:
+        with state_lock:
+            cfg = load_bot_config() if callable(globals().get("load_bot_config")) else {}
+        if isinstance(cfg, dict) and cfg.get("gemini_api_key"):
+            return str(cfg["gemini_api_key"]).strip()
+    except Exception:
+        pass
+    return ""
+
+def _target_python_for_dir(work_cwd: str) -> str:
+    # Prefer virtual environment python if present in /app/.venv or project/parent dirs
+    candidates = [
+        "/app/.venv/bin/python3",
+        os.path.join(work_cwd or "", ".venv", "bin", "python3"),
+        os.path.join(os.path.dirname(work_cwd or ""), ".venv", "bin", "python3"),
+    ]
+    for c in candidates:
+        if c and os.path.exists(c):
+            return c
+    return sys.executable
+
+def gemini_verify_or_fix(prompt_text: str, timeout: int = 12) -> str:
+    """Optional Gemini verification helper using urllib/requests; never blocks if unavailable."""
+    api_key = _get_gemini_api_key()
+    if not api_key or not prompt_text:
+        return ""
+    try:
+        import urllib.request
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+        payload = json.dumps({
+            "contents": [{"parts": [{"text": prompt_text[:3500]}]}],
+            "generationConfig": {"temperature": 0.1, "maxOutputTokens": 400}
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        cands = data.get("candidates") or []
+        if cands:
+            parts = (cands[0].get("content") or {}).get("parts") or []
+            return "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+    except Exception as e:
+        logger.debug(f"Gemini helper skipped/failed: {e}")
+    return ""
 
 PERSISTENT_DIR = os.path.abspath(os.getenv("PERSISTENT_DIR", "."))
 os.makedirs(PERSISTENT_DIR, exist_ok=True)
@@ -369,16 +422,22 @@ def mask_secret(val: str) -> str:
     return f"{s[:4]}...{s[-4:]}"
 
 def parse_env_pairs(raw_text: str) -> dict:
-    """Parses one or multiple KEY=VALUE lines into a dict."""
+    """Parses one or multiple KEY=VALUE or KEY : VALUE lines cleanly into a dict."""
     parsed = {}
-    for line in raw_text.splitlines():
-        line = line.strip()
+    if not raw_text:
+        return parsed
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
+        if line.lower().startswith("export "):
+            line = line[7:].strip()
         if "=" in line:
             k, v = line.split("=", 1)
-            k = k.strip().replace(" ", "_")
-            v = v.strip().strip('"').strip("'")
+            k = re.sub(r"[^A-Za-z0-9_]", "_", k.strip()).strip("_")
+            v = v.strip()
+            if len(v) >= 2 and ((v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'"))):
+                v = v[1:-1]
             if k:
                 parsed[k] = v
     return parsed
@@ -418,13 +477,23 @@ IMPORT_TO_PIP_MAP = {
     "apscheduler": "APScheduler"
 }
 
+IMPORT_TO_PIP_MAP.update({
+    "libsql_experimental": "libsql-experimental",
+    "aiohttp_socks": "aiohttp-socks",
+    "socks": "PySocks",
+    "Crypto": "pycryptodome",
+})
+
 STDLIB_MODULES = {
     "os", "sys", "re", "json", "time", "datetime", "math", "random", "logging",
     "threading", "subprocess", "shutil", "zipfile", "tarfile", "ast", "signal",
-    "asyncio", "typing", "pathlib", "collections", "itertools", "functools",
-    "urllib", "http", "socket", "ssl", "hashlib", "hmac", "base64", "uuid",
-    "sqlite3", "csv", "io", "copy", "traceback", "inspect", "importlib",
-    "tempfile", "glob", "platform", "getpass", "string", "textwrap", "enum"
+    "asyncio", "typing", "typing_extensions", "pathlib", "collections", "itertools",
+    "functools", "urllib", "http", "socket", "ssl", "hashlib", "hmac", "base64",
+    "uuid", "sqlite3", "csv", "io", "copy", "traceback", "inspect", "importlib",
+    "tempfile", "glob", "platform", "getpass", "string", "textwrap", "enum",
+    "__future__", "argparse", "concurrent", "contextvars", "struct", "warnings",
+    "dataclasses", "abc", "queue", "pickle", "tarfile", "gzip", "zlib", "shlex",
+    "ipaddress", "decimal", "fractions", "statistics", "pprint", "unittest"
 }
 
 PLACEHOLDER_TOKEN_PATTERNS = [
@@ -695,8 +764,11 @@ def spawn_bot_process(cmd: list, cwd: str, log_path: str, env_vars: dict = None)
         for k, v in env_vars.items():
             env[str(k)] = str(v)
 
+    run_cmd = list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)]
+    if run_cmd and run_cmd[0] in ("python", "python3", sys.executable):
+        run_cmd[0] = _target_python_for_dir(cwd)
     proc = subprocess.Popen(
-        cmd,
+        run_cmd,
         cwd=cwd,
         stdout=log_fh,
         stderr=subprocess.STDOUT,
@@ -891,7 +963,7 @@ def background_supervisor_loop():
                         pkg = diag["key"]
                         append_system_log(log_path, f"Auto-Fix Agent detected missing package '{pkg}'. Installing...")
                         try:
-                            subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", pkg], cwd=b["dir"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+                            subprocess.run([_target_python_for_dir(b["dir"]), "-m", "pip", "install", "--no-cache-dir", pkg], cwd=b["dir"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
                             terminate_bot_process(b)
                             new_proc, new_fh = spawn_bot_process(b["cmd"], b["dir"], log_path, b.get("env_vars"))
                             with state_lock:
@@ -1467,7 +1539,7 @@ def _deployment_worker(chat_id, user_id, source_path, project_name, is_git=False
     req_path = os.path.join(work_cwd, "requirements.txt")
     if os.path.exists(req_path):
         try:
-            subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-r", "requirements.txt"], cwd=work_cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            subprocess.run([_target_python_for_dir(work_cwd), "-m", "pip", "install", "--no-cache-dir", "-r", "requirements.txt"], cwd=work_cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
         except Exception as e:
             logger.warning(f"pip install warning for {project_name}: {e}")
 
@@ -1517,7 +1589,7 @@ def _deployment_worker(chat_id, user_id, source_path, project_name, is_git=False
         if diag["type"] == "missing_module" and diag["key"]:
             pkg = diag["key"]
             bot.send_message(chat_id, f"🛠 *[AUTO-FIX AGENT]* Installing missing module `{escape_markdown(pkg)}` and retrying startup...", parse_mode="Markdown")
-            subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", pkg], cwd=work_cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+            subprocess.run([_target_python_for_dir(work_cwd), "-m", "pip", "install", "--no-cache-dir", pkg], cwd=work_cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
             proc, log_fh = spawn_bot_process(run_cmd, work_cwd, log_file_path, env_vars)
             time.sleep(3.5)
             poll_code = proc.poll()
@@ -1730,10 +1802,16 @@ def send_staged_options_prompt(chat_id: int, stage_id: str, message_id: int = No
         f"{env_preview}\n"
         f"Choose how you want to deploy this project:"
     )
-    markup = types.InlineKeyboardMarkup(row_width=1)
+    markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
         types.InlineKeyboardButton("🚀 Deploy Now", callback_data=f"stage_deploy_{stage_id}"),
-        types.InlineKeyboardButton("⚙️ Add Variables & Deploy", callback_data=f"stage_addvars_{stage_id}"),
+        types.InlineKeyboardButton("⚙️ Add / Edit Vars", callback_data=f"stage_addvars_{stage_id}")
+    )
+    markup.add(
+        types.InlineKeyboardButton("🔑 Set BOT_TOKEN", callback_data=f"stage_quicktok_{stage_id}"),
+        types.InlineKeyboardButton("🌐 Set Proxy Vars", callback_data=f"stage_quickpxy_{stage_id}")
+    )
+    markup.add(
         types.InlineKeyboardButton("❌ Cancel Upload", callback_data=f"stage_cancel_{stage_id}")
     )
 
@@ -2030,11 +2108,17 @@ def show_bot_variables_panel(chat_id: int, user_id: int, bot_id: str, message_id
         f"{vars_txt}\n\n"
         f"Adding or deleting variables automatically restarts your bot with the updated environment."
     )
-    markup = types.InlineKeyboardMarkup(row_width=1)
-    markup.add(types.InlineKeyboardButton("➕ Add / Update Variables", callback_data=f"addvar_bot_{bot_id}"))
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("➕ Add / Edit Vars", callback_data=f"addvar_bot_{bot_id}"),
+        types.InlineKeyboardButton("🔄 Restart Bot", callback_data=f"restart_bot_{bot_id}")
+    )
     for k in list(env_vars.keys())[:15]:
-        markup.add(types.InlineKeyboardButton(f"🗑 Delete Var: {k}", callback_data=f"delvar_bot_{bot_id}|{k}"))
-    markup.add(types.InlineKeyboardButton("🔙 Back to My Bots", callback_data="view_my_bots_list"))
+        markup.add(types.InlineKeyboardButton(f"🗑 Delete {k}", callback_data=f"delvar_bot_{bot_id}|{k}"))
+    markup.add(
+        types.InlineKeyboardButton("📜 View Logs", callback_data=f"logs_bot_{bot_id}"),
+        types.InlineKeyboardButton("🔙 My Bots", callback_data="view_my_bots_list")
+    )
 
     if message_id:
         try:
@@ -2342,6 +2426,38 @@ def handle_callbacks(call):
             f"DATABASE_URL=sqlite:///bot.db\n"
             f"```\n"
             f"Send `/cancel` to cancel.",
+            parse_mode="Markdown"
+        )
+        return
+
+    if call.data.startswith("stage_quicktok_"):
+        stage_id = call.data.replace("stage_quicktok_", "")
+        with state_lock:
+            st = staged_uploads.get(stage_id)
+        if not st or (st["user_id"] != user_id and not is_admin(user_id)):
+            bot.answer_callback_query(call.id, "⚠️ Staged upload expired.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        user_input_states[user_id] = {"action": "agent_fix_staged_var", "stage_id": stage_id, "var_key": "BOT_TOKEN"}
+        bot.send_message(
+            call.message.chat.id,
+            f"🔑 Send `BOT_TOKEN` for *{escape_markdown(st['proj_name'])}* (raw token or `BOT_TOKEN=...`), or `/cancel`:",
+            parse_mode="Markdown"
+        )
+        return
+
+    if call.data.startswith("stage_quickpxy_"):
+        stage_id = call.data.replace("stage_quickpxy_", "")
+        with state_lock:
+            st = staged_uploads.get(stage_id)
+        if not st or (st["user_id"] != user_id and not is_admin(user_id)):
+            bot.answer_callback_query(call.id, "⚠️ Staged upload expired.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        user_input_states[user_id] = {"action": "stage_add_vars", "stage_id": stage_id}
+        bot.send_message(
+            call.message.chat.id,
+            f"🌐 Send proxy variables for *{escape_markdown(st['proj_name'])}* (`PROXY_TYPE`, `PROXY_USER`, `PROXY_PASS`, `PROXY_HOST`), or `/cancel`:",
             parse_mode="Markdown"
         )
         return
