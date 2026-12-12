@@ -757,12 +757,29 @@ def spawn_bot_process(cmd: list, cwd: str, log_path: str, env_vars: dict = None)
     if env_vars:
         write_dotenv_file(cwd, env_vars)
 
+    # Guard against a hosted child bot stealing or colliding with the hoster's own BOT_TOKEN
+    host_token_val = (BOT_TOKEN or "").strip()
+    safe_env_vars = dict(env_vars or {})
+    for tk in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TOKEN", "API_TOKEN"):
+        if tk in safe_env_vars and host_token_val and safe_env_vars[tk].strip() == host_token_val:
+            logger.warning(f"Blocked child bot from using hoster {tk} in {cwd}")
+            safe_env_vars.pop(tk, None)
+
     log_fh = open(log_path, "a+", encoding="utf-8", errors="replace")
-    env = os.environ.copy()
+    # Build an isolated environment for child bots so they don't inherit hoster BOT_TOKEN
+    env = {}
+    for base_k in ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "VIRTUAL_ENV"):
+        if base_k in os.environ:
+            env[base_k] = os.environ[base_k]
+    target_py = _target_python_for_dir(cwd)
+    venv_bin = os.path.dirname(target_py) if target_py else ""
+    if venv_bin and os.path.isdir(venv_bin):
+        env["PATH"] = f"{venv_bin}:{env.get('PATH', '')}"
+        env["VIRTUAL_ENV"] = os.path.dirname(venv_bin)
     env["PYTHONUNBUFFERED"] = "1"
-    if env_vars:
-        for k, v in env_vars.items():
-            env[str(k)] = str(v)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    for k, v in safe_env_vars.items():
+        env[str(k)] = str(v)
 
     run_cmd = list(cmd) if isinstance(cmd, (list, tuple)) else [str(cmd)]
     if run_cmd and run_cmd[0] in ("python", "python3", sys.executable):
@@ -1807,9 +1824,14 @@ def send_staged_options_prompt(chat_id: int, stage_id: str, message_id: int = No
         types.InlineKeyboardButton("🚀 Deploy Now", callback_data=f"stage_deploy_{stage_id}"),
         types.InlineKeyboardButton("⚙️ Add / Edit Vars", callback_data=f"stage_addvars_{stage_id}")
     )
+    st_ptype = str(env_vars.get("PROXY_TYPE", "http")).strip().lower()
+    st_next_ptype = "socks5" if st_ptype != "socks5" else "http"
     markup.add(
         types.InlineKeyboardButton("🔑 Set BOT_TOKEN", callback_data=f"stage_quicktok_{stage_id}"),
-        types.InlineKeyboardButton("🌐 Set Proxy Vars", callback_data=f"stage_quickpxy_{stage_id}")
+        types.InlineKeyboardButton(f"🌐 Proxy ({st_ptype}→{st_next_ptype})", callback_data=f"stage_swtpxy_{stage_id}")
+    )
+    markup.add(
+        types.InlineKeyboardButton("⚙️ Set Proxy Vars", callback_data=f"stage_quickpxy_{stage_id}")
     )
     markup.add(
         types.InlineKeyboardButton("❌ Cancel Upload", callback_data=f"stage_cancel_{stage_id}")
@@ -1942,6 +1964,9 @@ def handle_text_messages(message):
                 bot.reply_to(message, "⚠️ Deployment session expired. Please upload your file again.")
                 return
 
+            if var_key in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TOKEN", "API_TOKEN") and (BOT_TOKEN or "").strip() and val.strip() == (BOT_TOKEN or "").strip():
+                bot.reply_to(message, "⚠️ That token belongs to the hoster bot itself. Send a separate token for the hosted bot.", parse_mode="Markdown")
+                return
             env_vars = st.get("env_vars", {})
             env_vars[var_key] = val
             work_cwd = st["work_cwd"]
@@ -1978,6 +2003,9 @@ def handle_text_messages(message):
                 bot.reply_to(message, "⚠️ Bot no longer exists.")
                 return
 
+            if var_key in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TOKEN", "API_TOKEN") and (BOT_TOKEN or "").strip() and val.strip() == (BOT_TOKEN or "").strip():
+                bot.reply_to(message, "⚠️ That token belongs to the hoster bot itself. Send a separate token for the hosted bot.", parse_mode="Markdown")
+                return
             b.setdefault("env_vars", {})[var_key] = val
             patch_placeholder_tokens_in_code(b["dir"], val)
             write_dotenv_file(b["dir"], b["env_vars"])
@@ -2017,7 +2045,14 @@ def handle_text_messages(message):
                 bot.reply_to(message, "⚠️ Bot not found.")
                 return
 
-            b.setdefault("env_vars", {}).update(pairs)
+            cleaned_pairs = {
+                k: v for k, v in pairs.items()
+                if not (k in ("BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "TOKEN", "API_TOKEN") and (BOT_TOKEN or "").strip() and v.strip() == (BOT_TOKEN or "").strip())
+            }
+            if not cleaned_pairs and pairs:
+                bot.reply_to(message, "⚠️ Cannot set a child bot's token to the hoster's own BOT_TOKEN. Provide that child bot's own token.", parse_mode="Markdown")
+                return
+            b.setdefault("env_vars", {}).update(cleaned_pairs)
             write_dotenv_file(b["dir"], b["env_vars"])
             append_system_log(b["log_path"], f"Updated {len(pairs)} variable(s) and restarted bot.")
             terminate_bot_process(b)
@@ -2081,6 +2116,29 @@ def handle_text_messages(message):
         bot.reply_to(message, "💡 Send a `.zip` / `.tar` archive, script file, or a GitHub repository URL to deploy your bot!")
 
 # ------------------------------------------------------------------------------
+def restart_active_bot_entry(bot_id: str, reason: str = "Restarted") -> tuple[bool, str]:
+    with state_lock:
+        b = active_bots.get(bot_id)
+        if not b:
+            return False, "Bot not found."
+        b_copy = dict(b)
+    if b_copy.get("log_path"):
+        append_system_log(b_copy["log_path"], reason)
+    terminate_bot_process(b_copy)
+    env_vars = dict(b_copy.get("env_vars") or {})
+    new_proc, new_fh = spawn_bot_process(b_copy["cmd"], b_copy["dir"], b_copy["log_path"], env_vars)
+    with state_lock:
+        if bot_id not in active_bots:
+            return False, "Bot was removed during restart."
+        active_bots[bot_id]["process"] = new_proc
+        active_bots[bot_id]["log_fh"] = new_fh
+        active_bots[bot_id]["env_vars"] = env_vars
+        active_bots[bot_id]["manually_stopped"] = False
+        active_bots[bot_id]["crash_notified"] = False
+        active_bots[bot_id]["started_at"] = time.time()
+    save_active_bots_state()
+    return True, "Restarted."
+
 # 13. VARIABLES & LOGS MANAGEMENT PANELS
 # ------------------------------------------------------------------------------
 
@@ -2108,15 +2166,20 @@ def show_bot_variables_panel(chat_id: int, user_id: int, bot_id: str, message_id
         f"{vars_txt}\n\n"
         f"Adding or deleting variables automatically restarts your bot with the updated environment."
     )
+    cur_ptype = str(env_vars.get("PROXY_TYPE", "http")).strip().lower()
+    next_ptype = "socks5" if cur_ptype != "socks5" else "http"
     markup = types.InlineKeyboardMarkup(row_width=2)
     markup.add(
         types.InlineKeyboardButton("➕ Add / Edit Vars", callback_data=f"addvar_bot_{bot_id}"),
-        types.InlineKeyboardButton("🔄 Restart Bot", callback_data=f"restart_bot_{bot_id}")
+        types.InlineKeyboardButton(f"🔀 Switch Proxy ({next_ptype})", callback_data=f"swtproxy_bot_{bot_id}")
+    )
+    markup.add(
+        types.InlineKeyboardButton("🔄 Restart Bot", callback_data=f"restart_bot_{bot_id}"),
+        types.InlineKeyboardButton("📜 View Logs", callback_data=f"logs_bot_{bot_id}")
     )
     for k in list(env_vars.keys())[:15]:
         markup.add(types.InlineKeyboardButton(f"🗑 Delete {k}", callback_data=f"delvar_bot_{bot_id}|{k}"))
     markup.add(
-        types.InlineKeyboardButton("📜 View Logs", callback_data=f"logs_bot_{bot_id}"),
         types.InlineKeyboardButton("🔙 My Bots", callback_data="view_my_bots_list")
     )
 
@@ -2462,6 +2525,27 @@ def handle_callbacks(call):
         )
         return
 
+    if call.data.startswith("stage_swtpxy_"):
+        stage_id = call.data.replace("stage_swtpxy_", "")
+        with state_lock:
+            st = staged_uploads.get(stage_id)
+            if st and (st["user_id"] == user_id or is_admin(user_id)):
+                ev = st.setdefault("env_vars", {})
+                cur_t = str(ev.get("PROXY_TYPE", "http")).strip().lower()
+                new_t = "socks5" if cur_t != "socks5" else "http"
+                ev["PROXY_TYPE"] = new_t
+                if st.get("work_cwd"):
+                    write_dotenv_file(st["work_cwd"], ev)
+            else:
+                st = None
+        save_staged_uploads()
+        if not st:
+            bot.answer_callback_query(call.id, "⚠️ Staged upload expired.", show_alert=True)
+            return
+        bot.answer_callback_query(call.id, f"Proxy type set to {st['env_vars'].get('PROXY_TYPE')}!")
+        send_staged_options_prompt(call.message.chat.id, stage_id, call.message.message_id)
+        return
+
     if call.data.startswith("stage_cancel_"):
         stage_id = call.data.replace("stage_cancel_", "")
         with state_lock:
@@ -2624,6 +2708,27 @@ def handle_callbacks(call):
             f"Example: `BOT_TOKEN=123456:ABC...`\nSend `/cancel` to abort.",
             parse_mode="Markdown"
         )
+        return
+
+    if call.data.startswith("swtproxy_bot_"):
+        bot_id = call.data.replace("swtproxy_bot_", "")
+        with state_lock:
+            b = active_bots.get(bot_id)
+        if not b or (b["user_id"] != user_id and not is_admin(user_id)):
+            bot.answer_callback_query(call.id, "⛔ Access denied.", show_alert=True)
+            return
+        with state_lock:
+            ev = b.setdefault("env_vars", {})
+            cur_t = str(ev.get("PROXY_TYPE", "http")).strip().lower()
+            new_t = "socks5" if cur_t != "socks5" else "http"
+            ev["PROXY_TYPE"] = new_t
+            b_dir = b.get("dir")
+        if b_dir:
+            write_dotenv_file(b_dir, ev)
+        save_active_bots_state()
+        ok, msg = restart_active_bot_entry(bot_id, f"Switched PROXY_TYPE to {new_t} and restarted bot.")
+        bot.answer_callback_query(call.id, f"Proxy switched to {new_t}!" if ok else msg, show_alert=not ok)
+        show_bot_variables_panel(call.message.chat.id, user_id, bot_id, call.message.message_id)
         return
 
     if call.data.startswith("delvar_bot_"):
@@ -2831,6 +2936,11 @@ def handle_callbacks(call):
         except Exception:
             bot.send_message(call.message.chat.id, text, parse_mode="Markdown", reply_markup=get_back_keyboard())
         return
+
+    try:
+        bot.answer_callback_query(call.id, "Updated.")
+    except Exception:
+        pass
 
 # ------------------------------------------------------------------------------
 # 15. MAIN POLLING LOOP, AUTO-RECOVERY & SUPERVISOR START
