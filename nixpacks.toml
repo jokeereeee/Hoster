@@ -1,5 +1,8 @@
 [phases.setup]
-nixPkgs = ["python3", "gcc"]
+nixPkgs = ["python311", "git", "nodejs"]
+
+[phases.build]
+cmds = ["pip install -r requirements.txt"]
 
 [start]
 cmd = "python3 bot.py"
