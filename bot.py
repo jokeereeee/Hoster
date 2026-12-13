@@ -84,7 +84,7 @@ MAX_BOTS_PER_ADMIN = int(os.getenv("MAX_BOTS_PER_ADMIN", "50"))
 MAX_CHANNELS = int(os.getenv("MAX_CHANNELS", "10"))
 MAX_LOG_BYTES = int(os.getenv("MAX_LOG_BYTES", str(1024 * 1024)))  # 1 MB per bot log cap
 AUTO_RESTART_CRASHED = os.getenv("AUTO_RESTART_CRASHED", "true").lower() in ("1", "true", "yes")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "AQ.Ab8RN6LAZJ5EPAEUIEmG3uKGP-fgy78fMLDIvI5nFTqRqpLTmQ").strip()
 
 def _get_gemini_api_key() -> str:
     if GEMINI_API_KEY:
